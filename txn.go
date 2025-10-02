@@ -53,6 +53,8 @@ type oracle struct {
 
 type committedTxn struct {
 	ts uint64
+	commitTs    uint64 // the commit timestamp passed in CommitAt
+    commitTsSet bool
 	// ConflictKeys Keeps track of the entries written at timestamp ts.
 	conflictKeys map[uint64]struct{}
 }
@@ -615,6 +617,9 @@ func (txn *Txn) Discard() {
 // 	return ret, nil
 // }
 
+// commitAndSend finalizes the transaction by packaging entries
+// and CAS-prepending them into db.root for later flush.
+
 func (txn *Txn) commitAndSend() (func() error, error) {
     orc := txn.db.orc
 
@@ -665,7 +670,10 @@ func (txn *Txn) commitAndSend() (func() error, error) {
             meta:  bitFinTxn,
         })
     }
-
+	if txn.db.opt.Logger != nil {
+		txn.db.opt.Logger.Infof("[DEBUG:cas-prepend] ts=%d entries=%d", txn.commitTs, len(entries))
+	}
+	
     // 🚀 CAS-prepend into Level-0 root
     node := &upsertNode{kvs: entries}
     for {
@@ -683,6 +691,7 @@ func (txn *Txn) commitAndSend() (func() error, error) {
     }
     return ret, nil
 }
+
 
 
 func (txn *Txn) commitPrecheck() error {

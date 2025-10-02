@@ -13,14 +13,26 @@ import (
 )
 
 // withDB opens a DB for the duration of fn. Works for *testing.T and *testing.B.
-func withDB(tb testing.TB, managed bool, fn func(db *DB)) {
+// withDB opens a DB for the duration of fn. Works for *testing.T and *testing.B.
+// `forceFlush` determines whether to set tiny memtable size and compaction for flush testing.
+func withDB(tb testing.TB, managed bool, forceFlush bool, fn func(db *DB)) {
 	tb.Helper()
 
 	// Use an isolated temp dir for each test/bench.
 	opts := DefaultOptions(tb.TempDir())
-	// Keep it simple/fast and reduce background noise.
-	opts.NumCompactors = 0
-	opts.CompactL0OnClose = false
+
+	if forceFlush {
+		// Force frequent flushes + compaction (for cold/hot tests, compaction tests, etc.)
+		opts.MemTableSize = 1 << 10   // 1 KB
+		opts.ValueThreshold = 32      // small values
+		opts.NumCompactors = 2        // enable background compaction
+		opts.CompactL0OnClose = true  // flush+compact on close
+	} else {
+		// Keep defaults for simple memtable-only tests (so data stays in memory).
+		// Don't override MemTableSize/ValueThreshold so they remain large.
+		opts.NumCompactors = 0        // avoid background noise
+		opts.CompactL0OnClose = false
+	}
 
 	var (
 		db  *DB
@@ -37,6 +49,8 @@ func withDB(tb testing.TB, managed bool, fn func(db *DB)) {
 	tb.Cleanup(func() { _ = db.Close() })
 	fn(db)
 }
+
+
 func logLatest(t *testing.T, db *DB, key []byte) {
 	t.Helper()
 
@@ -58,7 +72,7 @@ func logLatest(t *testing.T, db *DB, key []byte) {
 // --- 1) Correctness: latest timestamp wins for a key.
 
 func TestLatestWins(t *testing.T) {
-	withDB(t, true, func(db *DB) {
+	withDB(t, true,false, func(db *DB) {
 		k := []byte("k")
 		v1 := []byte("v1")
 		v2 := []byte("v2")
@@ -112,7 +126,7 @@ func TestLatestWins(t *testing.T) {
 // Spin many writers concurrently; ensure forward progress (commits happen).
 
 func TestWritersAreNonBlocking(t *testing.T) {
-	withDB(t, false, func(db *DB) {
+	withDB(t, false, false, func(db *DB) {
 		var (
 			stop    int32
 			commits uint64
@@ -151,7 +165,7 @@ func TestWritersAreNonBlocking(t *testing.T) {
 // --- 3) Micro-benchmark: parallel ingest on managed timestamps.
 
 func BenchmarkLockFreeIngest(b *testing.B) {
-	withDB(b, true, func(db *DB) {
+	withDB(b, true, false,func(db *DB) {
 		b.ReportAllocs()
 		b.ResetTimer()
 
@@ -170,7 +184,6 @@ func BenchmarkLockFreeIngest(b *testing.B) {
 		})
 	})
 }
-
 func TestTimestampScenarios(t *testing.T) {
     type writeOp struct {
         ts  uint64
@@ -271,15 +284,22 @@ func TestTimestampScenarios(t *testing.T) {
         },
         {
             name: "partitioned fanout (if enabled)",
-            writes: []writeOp{
-                {60, []byte("p1:k"), []byte("A")},
-                {61, []byte("p2:k"), []byte("B")},
-            },
+            writes: func() []writeOp {
+                var w []writeOp
+                for i := 1; i <= 150; i++ {
+                    w = append(w, writeOp{uint64(i), []byte(fmt.Sprintf("p1:k%d", i)), []byte("A")})
+                }
+                for i := 151; i <= 300; i++ {
+                    w = append(w, writeOp{uint64(i), []byte(fmt.Sprintf("p2:k%d", i-150)), []byte("B")})
+                }
+                return w
+            }(),
             reads: []readOp{
-                {math.MaxUint64, []byte("p1:k"), []byte("A"), false},
-                {math.MaxUint64, []byte("p2:k"), []byte("B"), false},
+                {math.MaxUint64, []byte("p1:k1"), []byte("A"), false},
+                {math.MaxUint64, []byte("p2:k1"), []byte("B"), false},
             },
-            triggerFlush: true,
+            triggerFlush:   true,
+            triggerCompact: true,
         },
         {
             name: "compaction preserves latest",
@@ -307,8 +327,11 @@ func TestTimestampScenarios(t *testing.T) {
         },
     }
 
-    withDB(t, true, func(db *DB) {
-        for _, sc := range scenarios {
+    for _, sc := range scenarios {
+        // Decide whether this scenario needs flush/compaction enabled.
+        forceFlush := sc.triggerFlush || sc.triggerCompact
+
+        withDB(t, true, forceFlush, func(db *DB) {
             t.Run(sc.name, func(t *testing.T) {
                 // writes
                 for _, w := range sc.writes {
@@ -324,13 +347,11 @@ func TestTimestampScenarios(t *testing.T) {
                 }
 
                 if sc.triggerFlush {
-                    // simulate flush
                     if err := db.handleMemTableFlushPartitioned(); err != nil {
                         t.Fatalf("flush error: %v", err)
                     }
                 }
                 if sc.triggerCompact {
-                    // simulate compaction at L0
                     db.lc.checkPartitionOverflow(0)
                 }
 
@@ -353,7 +374,8 @@ func TestTimestampScenarios(t *testing.T) {
                     }
                 }
             })
-        }
-    })
+        })
+    }
 }
+
 

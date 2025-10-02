@@ -1625,105 +1625,223 @@ func (s *levelsController) close() error {
 	return y.Wrap(err, "levelsController.Close")
 }
 
-func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) (
-	y.ValueStruct, error) {
 
+// func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) (
+// 	y.ValueStruct, error) {
+
+// 	if s.kv.IsClosed() {
+// 		return y.ValueStruct{}, ErrDBClosed
+// 	}
+
+// 	version := y.ParseTs(key)
+// 	logicalKey := y.ParseKey(key)
+// 	log.Printf("[DEBUG:get] request key=%q ts=%d startLevel=%d", logicalKey, version, startLevel)
+
+// 	for _, h := range s.levels {
+// 		if h.level < startLevel {
+// 			continue
+// 		}
+
+// 		h.RLock()
+// 		var tbls []*table.Table
+// 		if s.kv.opt.PartitionFanOut > 1 && len(h.partitionedTables) > 0 {
+// 			// Partitioned fanout path
+// 			pid := int(z.MemHash(logicalKey) % uint64(s.kv.opt.PartitionFanOut))
+// 			tbls = h.partitionedTables[pid]
+// 			log.Printf("[DEBUG:get] level=%d partitioned pid=%d tables=%d", h.level, pid, len(tbls))
+// 		} else {
+// 			// Non-partitioned path
+// 			tbls = h.tables
+// 			log.Printf("[DEBUG:get] level=%d non-partitioned tables=%d", h.level, len(tbls))
+// 		}
+
+// 		for _, tbl := range tbls {
+// 			itr := tbl.NewIterator(table.NOCACHE)
+// 			itr.Seek(key)
+
+// 			if !itr.Valid() {
+// 				log.Printf("[DEBUG:get] level=%d table=%d key=%q not valid", h.level, tbl.ID(), logicalKey)
+// 				itr.Close()
+// 				continue
+// 			}
+
+// 			k := itr.Key()
+// 			val := itr.ValueCopy()
+// 			log.Printf("[DEBUG:get] level=%d table=%d found key=%q ts=%d val=%q meta=%d",
+// 				h.level, tbl.ID(), y.ParseKey(k), val.Version, val.Value, val.Meta)
+
+// 			if bytes.Equal(y.ParseKey(k), logicalKey) {
+// 				// Deleted/tombstoned entries should be invisible
+// 				if val.Meta == 0 && val.Value == nil {
+// 					log.Printf("[DEBUG:get] tombstone at level=%d table=%d", h.level, tbl.ID())
+// 					itr.Close()
+// 					continue
+// 				}
+
+// 				// If we found exactly this version → return immediately
+// 				if val.Version == version {
+// 					itr.Close()
+// 					log.Printf("[DEBUG:get] exact version match ts=%d returning val=%q", version, val.Value)
+// 					return val, nil
+// 				}
+
+// 				// Otherwise, track the max version seen
+// 				if maxVs.Version < val.Version {
+// 					log.Printf("[DEBUG:get] updating maxVs from ts=%d to ts=%d", maxVs.Version, val.Version)
+// 					maxVs = val
+// 				}
+// 			}
+// 			itr.Close()
+// 		}
+// 		h.RUnlock()
+// 	}
+
+// 	if len(maxVs.Value) > 0 {
+// 		y.NumGetsWithResultsAdd(s.kv.opt.MetricsEnabled, 1)
+// 		log.Printf("[DEBUG:get] returning max version ts=%d val=%q", maxVs.Version, maxVs.Value)
+// 		return maxVs, nil
+// 	}
+
+// 	log.Printf("[DEBUG:get] no value found for key=%q ts=%d", logicalKey, version)
+// 	return y.ValueStruct{}, ErrKeyNotFound
+// }
+
+func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) (y.ValueStruct, error) {
 	if s.kv.IsClosed() {
 		return y.ValueStruct{}, ErrDBClosed
 	}
 
 	version := y.ParseTs(key)
 	logicalKey := y.ParseKey(key)
+	fmt.Printf("[DEBUG:get] start lookup key=%q ts=%d startLevel=%d\n", logicalKey, version, startLevel)
 
+	// ---------- Mutable memtable ----------
+	if s.kv.mt != nil {
+		vs := s.kv.mt.sl.Get(key)
+		if vs.Value != nil || vs.Meta != 0 {
+			fmt.Printf("[DEBUG:get] mt hit key=%q found version=%d\n", logicalKey, vs.Version)
+			if vs.Version == version {
+				return vs, nil
+			}
+			if vs.Version <= version && maxVs.Version < vs.Version {
+				maxVs = vs
+			}
+		} else {
+			fmt.Printf("[DEBUG:get] mt miss key=%q ts=%d\n", logicalKey, version)
+		}
+	}
+
+	// ---------- Immutable memtables ----------
+	for i, imm := range s.kv.imm {
+		vs := imm.sl.Get(key)
+		if vs.Value != nil || vs.Meta != 0 {
+			fmt.Printf("[DEBUG:get] imm[%d] hit key=%q found version=%d\n", i, logicalKey, vs.Version)
+			if vs.Version == version {
+				return vs, nil
+			}
+			if vs.Version <= version && maxVs.Version < vs.Version {
+				maxVs = vs
+			}
+		} else {
+			fmt.Printf("[DEBUG:get] imm[%d] miss key=%q ts=%d\n", i, logicalKey, version)
+		}
+	}
+
+	// ---------- SST levels ----------
 	for _, h := range s.levels {
 		if h.level < startLevel {
 			continue
 		}
 
 		h.RLock()
-		var tbls []*table.Table
-		if s.kv.opt.PartitionFanOut > 1 && len(h.partitionedTables) > 0 {
-			pid := int(z.MemHash(logicalKey) % uint64(s.kv.opt.PartitionFanOut))
-			tbls = h.partitionedTables[pid]
-		} else {
-			tbls = h.tables
+
+		// Compute pid from the level's actual partitioning, not from global options.
+		pid := -1
+		if n := len(h.partitionedTables); n > 0 {
+			pid = int(z.MemHash(logicalKey) % uint64(n))
+		}
+		fmt.Printf("[DEBUG:get] level=%d computed pid=%d for key=%q\n", h.level, pid, logicalKey)
+
+		// Build search order: matching partition (if any) first, then non-partitioned fallback.
+		type tableSet struct {
+			label string
+			tbls  []*table.Table
+		}
+		var searchSets []tableSet
+		if pid >= 0 && pid < len(h.partitionedTables) && len(h.partitionedTables[pid]) > 0 {
+			fmt.Printf("[DEBUG:get] level=%d partitioned path pid=%d numTables=%d\n",
+				h.level, pid, len(h.partitionedTables[pid]))
+			searchSets = append(searchSets, tableSet{"part", h.partitionedTables[pid]})
+		}
+		if len(h.tables) > 0 {
+			fmt.Printf("[DEBUG:get] level=%d non-partitioned tables=%d\n", h.level, len(h.tables))
+			searchSets = append(searchSets, tableSet{"nonpart", h.tables})
 		}
 
-		for _, tbl := range tbls {
-			// Iterator options are in the same package `table`
-			itr := tbl.NewIterator(table.NOCACHE)
+		if len(searchSets) == 0 {
+			h.RUnlock()
+			continue
+		}
 
-
-			defer itr.Close()
-		
-			// Seek to our key
-			itr.Seek(key)
-			if !itr.Valid() {
-				continue
-			}
-		
-			k := itr.Key()
-			if bytes.Equal(y.ParseKey(k), logicalKey) {
-				val := itr.ValueCopy() // already returns y.ValueStruct
-				if val.Meta == 0 && val.Value == nil {
+		for _, set := range searchSets {
+			for tIdx, tbl := range set.tbls {
+				// Timestamp pruning
+				if version < tbl.MinTimestamp() {
+					fmt.Printf("[DEBUG:get] level=%d %s tbl=%d SKIP (search ts=%d < minTs=%d)\n",
+						h.level, set.label, tIdx, version, tbl.MinTimestamp())
 					continue
 				}
-				if val.Version == version {
-					return val, nil
+				if tbl.MaxTimestamp() < maxVs.Version {
+					fmt.Printf("[DEBUG:get] level=%d %s tbl=%d SKIP (tbl.maxTs=%d < current.best=%d)\n",
+						h.level, set.label, tIdx, tbl.MaxTimestamp(), maxVs.Version)
+					continue
 				}
-				if maxVs.Version < val.Version {
-					maxVs = val
+
+				itr := tbl.NewIterator(table.NOCACHE)
+				itr.Seek(key)
+
+				if itr.Valid() {
+					k := itr.Key()
+					if bytes.Equal(y.ParseKey(k), logicalKey) {
+						val := itr.ValueCopy()
+						fmt.Printf("[DEBUG:get] level=%d %s tbl=%d HIT key=%q found.version=%d req.version=%d\n",
+							h.level, set.label, tIdx, logicalKey, val.Version, version)
+
+						if val.Meta != 0 || val.Value != nil {
+							if val.Version == version {
+								itr.Close()
+								h.RUnlock()
+								return val, nil
+							}
+							if val.Version <= version && val.Version > maxVs.Version {
+								fmt.Printf("[DEBUG:get] updating best for key=%q old.best=%d new.best=%d\n",
+									logicalKey, maxVs.Version, val.Version)
+								maxVs = val
+							}
+						}
+					}
+				} else {
+					fmt.Printf("[DEBUG:get] level=%d %s tbl=%d no match for key=%q\n",
+						h.level, set.label, tIdx, logicalKey)
 				}
+				itr.Close()
 			}
 		}
-		
-		
+
 		h.RUnlock()
 	}
 
-	if len(maxVs.Value) > 0 {
+	// ---------- Return best version seen ----------
+	if maxVs.Version > 0 {
+		fmt.Printf("[DEBUG:get] returning best key=%q version=%d\n", logicalKey, maxVs.Version)
 		y.NumGetsWithResultsAdd(s.kv.opt.MetricsEnabled, 1)
+		return maxVs, nil
 	}
-	return maxVs, nil
+
+	fmt.Printf("[DEBUG:get] FINAL miss key=%q ts=%d\n", logicalKey, version)
+	return y.ValueStruct{}, ErrKeyNotFound
 }
 
-
-// func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) (
-// 	y.ValueStruct, error) {
-// 	if s.kv.IsClosed() {
-// 		return y.ValueStruct{}, ErrDBClosed
-// 	}
-// 	// It's important that we iterate the levels from 0 on upward. The reason is, if we iterated
-// 	// in opposite order, or in parallel (naively calling all the h.RLock() in some order) we could
-// 	// read level L's tables post-compaction and level L+1's tables pre-compaction. (If we do
-// 	// parallelize this, we will need to call the h.RLock() function by increasing order of level
-// 	// number.)
-// 	version := y.ParseTs(key)
-// 	for _, h := range s.levels {
-// 		// Ignore all levels below startLevel. This is useful for GC when L0 is kept in memory.
-// 		if h.level < startLevel {
-// 			continue
-// 		}
-// 		vs, err := h.get(key) // Calls h.RLock() and h.RUnlock().
-// 		if err != nil {
-// 			return y.ValueStruct{}, y.Wrapf(err, "get key: %q", key)
-// 		}
-// 		if vs.Value == nil && vs.Meta == 0 {
-// 			continue
-// 		}
-// 		y.NumBytesReadsLSMAdd(s.kv.opt.MetricsEnabled, int64(len(vs.Value)))
-// 		if vs.Version == version {
-// 			return vs, nil
-// 		}
-// 		if maxVs.Version < vs.Version {
-// 			maxVs = vs
-// 		}
-// 	}
-// 	if len(maxVs.Value) > 0 {
-// 		y.NumGetsWithResultsAdd(s.kv.opt.MetricsEnabled, 1)
-// 	}
-// 	return maxVs, nil
-// }
 
 func appendIteratorsReversed(out []y.Iterator, th []*table.Table, opt int) []y.Iterator {
 	for i := len(th) - 1; i >= 0; i-- {

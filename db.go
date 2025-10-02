@@ -1144,9 +1144,12 @@ func (db *DB) handleMemTableFlushClassic(mt *memTable, dropPrefixes [][]byte) er
 }
 
 func (db *DB) handleMemTableFlushPartitioned() error {
+    fmt.Printf("[DEBUG:flush] starting flush...\n")
+
     // 🚀 Atomically swap out the CAS-prepended list
     head := db.root.Swap(nil)
     if head == nil {
+        fmt.Printf("[DEBUG:flush] nothing to flush (head=nil)\n")
         return nil // nothing to flush
     }
 
@@ -1154,13 +1157,18 @@ func (db *DB) handleMemTableFlushPartitioned() error {
     for n := head; n != nil; n = n.next {
         nodes = append(nodes, n)
     }
+    fmt.Printf("[DEBUG:flush] collected %d upsertNodes\n", len(nodes))
 
     var entries []*Entry
+    totalKVs := 0
     for _, node := range nodes {
+        totalKVs += len(node.kvs)
         entries = append(entries, node.kvs...)
     }
+    fmt.Printf("[DEBUG:flush] extracted total %d entries from nodes\n", totalKVs)
 
     if len(entries) == 0 {
+        fmt.Printf("[DEBUG:flush] no entries, aborting flush\n")
         return nil
     }
 
@@ -1170,9 +1178,28 @@ func (db *DB) handleMemTableFlushPartitioned() error {
         }
         return entries[i].version < entries[j].version
     })
+    fmt.Printf("[DEBUG:flush] sorted %d entries by (key, version)\n", len(entries))
 
     // 🚀 Now hand these entries to Level-0 logic in levels.go
-    return db.lc.flushEntriesToPartitions(entries)
+    err := db.lc.flushEntriesToPartitions(entries)
+    if err != nil {
+        fmt.Printf("[DEBUG:flush] ERROR during flushEntriesToPartitions: %v\n", err)
+        return err
+    }
+
+    // Inspect L0 state after flush
+    l0 := db.lc.levels[0]
+    totalTables := len(l0.tables)
+    totalPartTables := 0
+    for pid, tbls := range l0.partitionedTables {
+        totalPartTables += len(tbls)
+        fmt.Printf("[DEBUG:flush] L0 partition %d now has %d tables\n", pid, len(tbls))
+    }
+
+    fmt.Printf("[DEBUG:flush] flush completed, L0 non-partitioned=%d, partitioned=%d\n",
+        totalTables, totalPartTables)
+
+    return nil
 }
 
 
@@ -1273,8 +1300,21 @@ func (db *DB) flushMemtable(lc *z.Closer) {
 			mt.DecrRef() // Return memory.
 			// unlock
 			db.lock.Unlock()
+
+			count := 0
+		it := mt.sl.NewIterator()
+		for it.SeekToFirst(); it.Valid(); it.Next() {
+			count++
+		}
+		it.Close()
+		
+		fmt.Printf("[DEBUG:flush] flushing memtable with %d keys to L0\n", count)
+
 			break
 		}
+		
+		
+
 	}
 }
 
